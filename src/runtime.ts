@@ -226,12 +226,17 @@ async function probeHealth(
         service?: unknown;
         version?: unknown;
       };
-      // ## 必须确认「这真的是 LRC」（一轮 minor 4 / 二轮 major）
+      // ## 必须确认「这真的是 LRC」（一轮 minor 4 / 二轮 major / 三轮复查）
       //
       // 只判 `response.ok` 会把同端口上任何 HTTP 服务当成 LRC 复用；
       // 若 body 解析失败还放行，等于「任何返回 200 的服务」都能通过。
-      // 身份判据只认 LRC `/health` 的两个特征字段：`version` 只用于取值，
-      // 不参与身份识别（带版本号的健康检查太常见）。
+      //
+      // 强特征是 `service === 'loong-recall'`（LRC 专属标识）；`status==='running'`
+      // 只是兼容旧版 / 最小 /health 响应的**弱兜底**——理论上任意健康检查服务都
+      // 可能返回它，裸 status 并非强身份证明。之所以保留弱兜底而不收紧到必须有
+      // service：3099 是 LRC 保留端口、真实 LRC 同时带 service 与 version，而收紧
+      // 会误杀只返回 status 的旧版实例与测试 mock，残留误判风险可接受。
+      // `version` 只用于取值，不单独参与身份识别（带版本号的健康检查太常见）。
       const looksLikeLrc = body.status === 'running' || body.service === 'loong-recall';
       if (!looksLikeLrc) return { ok: false };
       return {

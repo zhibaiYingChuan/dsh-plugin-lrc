@@ -339,17 +339,27 @@ export class Offloader {
   private lastFlushMerged = 0;
   private totalFolded = 0;
   private foldBatches = 0;
+  /**
+   * 轮内桶写库失败（已回桶、不丢数据）时的错误上报槽。
+   *
+   * Offloader 刻意不依赖 DSH / logger：回桶重试是它的内部行为，但「LRC 长时间
+   * 不可用、记忆一直没写进去」必须对宿主可见并驱动重连，否则就是静默失效
+   * （独立审查 major）。由 index.ts 注入，口径与主批量 flush() 的 catch 一致。
+   */
+  private readonly onFlushError?: (error: unknown, owner: string) => void;
 
   constructor(
     client: LrcClient | null,
     cursors: CursorStore,
     config: Partial<OffloadConfig> = {},
     recentStore?: RecentStore,
+    onFlushError?: (error: unknown, owner: string) => void,
   ) {
     this.client = client;
     this.cursors = cursors;
     this.config = { ...DEFAULT_OFFLOAD_CONFIG, ...config };
     this.recentStore = recentStore;
+    this.onFlushError = onFlushError;
     // 查重窗口跨插件重启保留：否则重启后换措辞复述会重新入库
     this.recent = recentStore?.load() ?? [];
   }
@@ -847,6 +857,14 @@ export class Offloader {
         const current = this.turnFacts.get(key) ?? [];
         this.turnFacts.set(key, [...list, ...current]);
         if (since !== undefined) this.turnFactsSince.set(key, since);
+        // 上报但不 rethrow：数据已安全回桶，轮末 / 超时冲刷的调用方不应被单次
+        // 写失败打断。错误槽负责日志可见性与连接失效（独立审查 major）。
+        try {
+          this.onFlushError?.(error, key);
+        } catch {
+          // 上报本身（logger / invalidate）若再失败，无处可报，也绝不能
+          // 影响回桶结果与后续桶处理。
+        }
         // 继续处理其它桶：一个会话失败不该阻塞别的会话
         continue;
       }

@@ -2533,11 +2533,20 @@ var Offloader = class {
   lastFlushMerged = 0;
   totalFolded = 0;
   foldBatches = 0;
-  constructor(client, cursors, config = {}, recentStore) {
+  /**
+   * 轮内桶写库失败（已回桶、不丢数据）时的错误上报槽。
+   *
+   * Offloader 刻意不依赖 DSH / logger：回桶重试是它的内部行为，但「LRC 长时间
+   * 不可用、记忆一直没写进去」必须对宿主可见并驱动重连，否则就是静默失效
+   * （独立审查 major）。由 index.ts 注入，口径与主批量 flush() 的 catch 一致。
+   */
+  onFlushError;
+  constructor(client, cursors, config = {}, recentStore, onFlushError) {
     this.client = client;
     this.cursors = cursors;
     this.config = { ...DEFAULT_OFFLOAD_CONFIG, ...config };
     this.recentStore = recentStore;
+    this.onFlushError = onFlushError;
     this.recent = recentStore?.load() ?? [];
   }
   get connected() {
@@ -2940,6 +2949,10 @@ var Offloader = class {
         const current = this.turnFacts.get(key) ?? [];
         this.turnFacts.set(key, [...list, ...current]);
         if (since !== void 0) this.turnFactsSince.set(key, since);
+        try {
+          this.onFlushError?.(error, key);
+        } catch {
+        }
         continue;
       }
     }
@@ -6635,7 +6648,21 @@ ${latestSnapshot}`;
       foldMinFacts: config.foldMinFacts,
       foldMaxChars: config.foldMaxChars
     },
-    new RecentStore(join4(cacheDir, "recent.json"))
+    new RecentStore(join4(cacheDir, "recent.json")),
+    // 轮内桶（轮末 / 30 分钟超时 / 切会话）写库失败时，Offloader 已把数据回桶
+    // 保证不丢；这里补上它刻意不持有的「日志 + 连接失效」副作用，口径与主批量
+    // flush() 的 catch 一致：连接类错误 invalidate + bind(null)，业务错误只告警。
+    (error, owner) => {
+      const message = error instanceof Error ? error.message : String(error);
+      const who = owner.length > 0 ? `会话 ${owner}` : "默认桶";
+      if (isConnectionError(error)) {
+        connection.invalidate(message);
+        offloader?.bind(null);
+        ctx.logger.warn(`[lrc] 暂存沉淀失败，已回桶稍后重试（${who}），连接已标记失效：${message}`);
+      } else {
+        ctx.logger.warn(`[lrc] 暂存沉淀失败，已回桶稍后重试（${who}，不影响对话）：${message}`);
+      }
+    }
   );
   minutesLedgerStore.prune(MINUTES_LEDGER_MAX_FILES);
   function attachOffloader(client) {

@@ -3314,6 +3314,20 @@ export function apply(ctx: Context, config: Config): void {
       foldMaxChars: config.foldMaxChars,
     },
     new RecentStore(join(cacheDir, 'recent.json')),
+    // 轮内桶（轮末 / 30 分钟超时 / 切会话）写库失败时，Offloader 已把数据回桶
+    // 保证不丢；这里补上它刻意不持有的「日志 + 连接失效」副作用，口径与主批量
+    // flush() 的 catch 一致：连接类错误 invalidate + bind(null)，业务错误只告警。
+    (error: unknown, owner: string) => {
+      const message = error instanceof Error ? error.message : String(error);
+      const who = owner.length > 0 ? `会话 ${owner}` : '默认桶';
+      if (isConnectionError(error)) {
+        connection.invalidate(message);
+        offloader?.bind(null);
+        ctx.logger.warn(`[lrc] 暂存沉淀失败，已回桶稍后重试（${who}），连接已标记失效：${message}`);
+      } else {
+        ctx.logger.warn(`[lrc] 暂存沉淀失败，已回桶稍后重试（${who}，不影响对话）：${message}`);
+      }
+    },
   );
 
   // 账本文件清理：只保留最近 40 个会话，避免长期使用积累上百个小 JSON。

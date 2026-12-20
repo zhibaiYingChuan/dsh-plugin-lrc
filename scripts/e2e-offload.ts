@@ -195,7 +195,21 @@ try {
   //
   // 关掉折叠后走的正是 `foldEnabled=false` 这条回滚路径 ——
   // 也正是 fold.ts 承诺的「关闭后行为与引入折叠前逐字一致」。
-  const offloader = new Offloader(client, cursors, { project: 'demo', foldEnabled: false });
+  // 收集轮内桶写库失败的错误上报（Offloader 第 5 参 onFlushError），
+  // 验证 flushTurn 回桶后不再把错误静默吞掉（独立审查 major）。
+  const flushErrors: Array<{ owner: string; message: string }> = [];
+  const offloader = new Offloader(
+    client,
+    cursors,
+    { project: 'demo', foldEnabled: false },
+    undefined,
+    (error: unknown, owner: string) => {
+      flushErrors.push({
+        owner,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    },
+  );
 
   // 第 1 轮：40 行，含 6 条结论
   const round1: string[] = [];
@@ -439,6 +453,14 @@ try {
     migrateFailOnce = true;
     await offloader.flushTurn(ageSession);
     migrateFailOnce = false; // 兜底：若上一步没消费到，别影响后续用例
+    // 错误槽：回桶的同时必须把错误上报给宿主（major：此前 catch 静默吞错）
+    const reported = flushErrors.filter((e) => e.owner === ageSession);
+    check('冲刷失败经 onFlushError 上报（不静默吞错）', reported.length === 1, flushErrors);
+    check(
+      '上报内容是 migrate 失败且带会话归属',
+      reported[0]?.owner === ageSession && /500|boom|migrate/i.test(reported[0]?.message ?? ''),
+      reported[0],
+    );
     check('冲刷失败后数据回桶', offloader.turnPending(ageSession) === 1, offloader.turnPending(ageSession));
     const ageAfterFail = offloader.pendingAgeMs(ageSession, future);
     check(
